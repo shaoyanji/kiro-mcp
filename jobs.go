@@ -36,6 +36,9 @@ var jobIDRe = regexp.MustCompile(`^[a-f0-9]{8,32}$`)
 // separated list of tool categories (read, grep_search, execute_bash, ...).
 var trustToolsRe = regexp.MustCompile(`^[a-z0-9_,-]{1,200}$`)
 
+// nameArgRe validates --agent / --model values (single argv token, no flags).
+var nameArgRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,79}$`)
+
 // Job is the persisted record of one kiro-cli run. The prompt itself is not
 // stored — only a bounded preview and its sha256.
 type Job struct {
@@ -67,7 +70,10 @@ type runOptions struct {
 	Prompt        string
 	TrustTools    string
 	TrustAllTools bool
-	Sandbox       bool
+	Agent         string
+	Model         string
+	V3            bool
+	Cloud         bool
 	Timeout       time.Duration
 }
 
@@ -186,14 +192,23 @@ func promptPreview(p string) string {
 // buildArgs is the kiro-cli command line: `chat --no-interactive [flags] <prompt>`.
 func buildArgs(o runOptions) []string {
 	args := []string{"chat", "--no-interactive"}
+	if o.V3 {
+		args = append(args, "--v3")
+	}
+	if o.Cloud {
+		args = append(args, "--cloud")
+	}
 	if o.TrustAllTools {
 		args = append(args, "--trust-all-tools")
 	}
 	if o.TrustTools != "" {
 		args = append(args, "--trust-tools="+o.TrustTools)
 	}
-	if o.Sandbox {
-		args = append(args, "--sandbox")
+	if o.Agent != "" {
+		args = append(args, "--agent", o.Agent)
+	}
+	if o.Model != "" {
+		args = append(args, "--model", o.Model)
 	}
 	return append(args, o.Prompt)
 }

@@ -505,14 +505,31 @@ func TestGC(t *testing.T) {
 }
 
 func TestBuildArgs(t *testing.T) {
-	got := buildArgs(runOptions{Prompt: "p", TrustAllTools: true, TrustTools: "read", Sandbox: true})
-	want := []string{"chat", "--no-interactive", "--trust-all-tools", "--trust-tools=read", "--sandbox", "p"}
+	got := buildArgs(runOptions{Prompt: "p", TrustAllTools: true, TrustTools: "read", Agent: "reviewer", Model: "claude-sonnet-4.5", V3: true, Cloud: true})
+	want := []string{"chat", "--no-interactive", "--v3", "--cloud", "--trust-all-tools", "--trust-tools=read", "--agent", "reviewer", "--model", "claude-sonnet-4.5", "p"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("args: %v want %v", got, want)
 	}
 	got = buildArgs(runOptions{Prompt: "p"})
 	if strings.Join(got, "|") != "chat|--no-interactive|p" {
 		t.Fatalf("minimal args: %v", got)
+	}
+}
+
+func TestBadAgentModel(t *testing.T) {
+	_, ts := newTestServer(t, "")
+	defer ts.Close()
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"prompt": "hi", "agent": "--trust-all-tools"}, "bad_agent"},
+		{map[string]any{"prompt": "hi", "model": "a b"}, "bad_model"},
+	} {
+		doc, isErr := callTool(t, ts.URL, 1, "kiro_run", tc.args)
+		if !isErr || doc["error"] != tc.want {
+			t.Fatalf("%v: %v", tc.args, doc)
+		}
 	}
 }
 

@@ -243,7 +243,10 @@ type runArgs struct {
 	Prompt         string `json:"prompt"`
 	TrustTools     string `json:"trust_tools"`
 	TrustAllTools  bool   `json:"trust_all_tools"`
-	Sandbox        bool   `json:"sandbox"`
+	Agent          string `json:"agent"`
+	Model          string `json:"model"`
+	V3             bool   `json:"v3"`
+	Cloud          bool   `json:"cloud"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	WaitSeconds    int    `json:"wait_seconds"`
 }
@@ -298,6 +301,12 @@ func (s *Server) toolRun(raw json.RawMessage) (any, map[string]any) {
 	if a.TrustTools != "" && !trustToolsRe.MatchString(a.TrustTools) {
 		return toolErrorJSON("bad_trust_tools", map[string]any{"detail": "trust_tools must match [a-z0-9_,-]{1,200}, e.g. \"read,grep_search\""}), nil
 	}
+	if a.Agent != "" && !nameArgRe.MatchString(a.Agent) {
+		return toolErrorJSON("bad_agent", map[string]any{"detail": "agent must match [A-Za-z0-9][A-Za-z0-9._/@:-]{0,79}"}), nil
+	}
+	if a.Model != "" && !nameArgRe.MatchString(a.Model) {
+		return toolErrorJSON("bad_model", map[string]any{"detail": "model must match [A-Za-z0-9][A-Za-z0-9._/@:-]{0,79}"}), nil
+	}
 	timeout := s.cfg.JobTimeout
 	if a.TimeoutSeconds > 0 {
 		timeout = time.Duration(clampInt(a.TimeoutSeconds, 10, 3600)) * time.Second
@@ -308,7 +317,10 @@ func (s *Server) toolRun(raw json.RawMessage) (any, map[string]any) {
 		Prompt:        prompt,
 		TrustTools:    a.TrustTools,
 		TrustAllTools: a.TrustAllTools,
-		Sandbox:       a.Sandbox,
+		Agent:         a.Agent,
+		Model:         a.Model,
+		V3:            a.V3,
+		Cloud:         a.Cloud,
 		Timeout:       timeout,
 	})
 	if err != nil {
@@ -454,7 +466,8 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 				"description": "Start an async Kiro CLI run (kiro-cli chat --no-interactive). Returns a job object with job_id immediately; " +
 					"status is queued or running until the job finishes. Optional wait_seconds (0-120) blocks for that long and, if the job " +
 					"finishes, includes the output. Optional trust_tools (comma-separated categories passed as --trust-tools=..., e.g. " +
-					"\"read,grep_search\"), trust_all_tools (--trust-all-tools), sandbox (--sandbox), timeout_seconds (10-3600, default 900). " +
+					"\"read,grep_search\"), trust_all_tools (--trust-all-tools), agent (--agent NAME), model (--model NAME), v3 (--v3), " +
+					"cloud (--cloud sandbox), timeout_seconds (10-3600, default 900). " +
 					"The prompt is the only content sent to Kiro; the run happens in an empty scratch directory.",
 				"inputSchema": map[string]any{
 					"type": "object",
@@ -462,7 +475,10 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 						"prompt":          map[string]any{"type": "string", "description": "The prompt / task text for Kiro. Required."},
 						"trust_tools":     map[string]any{"type": "string", "description": "Optional. Comma-separated tool categories trusted for this run (kiro-cli --trust-tools=read,grep_search)."},
 						"trust_all_tools": map[string]any{"type": "boolean", "description": "Optional. Pass --trust-all-tools to kiro-cli."},
-						"sandbox":         map[string]any{"type": "boolean", "description": "Optional. Pass --sandbox to kiro-cli."},
+						"agent":           map[string]any{"type": "string", "description": "Optional. Agent name (kiro-cli --agent NAME)."},
+						"model":           map[string]any{"type": "string", "description": "Optional. Model id (kiro-cli --model NAME)."},
+						"v3":              map[string]any{"type": "boolean", "description": "Optional. Pass --v3 (V3 agent engine)."},
+						"cloud":           map[string]any{"type": "boolean", "description": "Optional. Pass --cloud (cloud sandbox, V3 only)."},
 						"timeout_seconds": map[string]any{"type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional. Wall-clock limit for the job; default 900."},
 						"wait_seconds":    map[string]any{"type": "integer", "minimum": 0, "maximum": 120, "description": "Optional. Block up to this many seconds for completion before returning the job (default 0)."},
 					},

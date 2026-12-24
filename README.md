@@ -23,7 +23,7 @@ Every route requires `Authorization: Bearer $KIRO_MCP_TOKEN`; missing/wrong toke
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `kiro_run` | `prompt` (required), `trust_tools`, `trust_all_tools`, `sandbox`, `timeout_seconds` (10-3600, default 900), `wait_seconds` (0-120, default 0) | job object (`job_id`, `status`, timings, `output`/`pending` when waited) |
+| `kiro_run` | `prompt` (required), `trust_tools`, `trust_all_tools`, `agent`, `model`, `v3`, `cloud`, `timeout_seconds` (10-3600, default 900), `wait_seconds` (0-120, default 0) | job object (`job_id`, `status`, timings, `output`/`pending` when waited) |
 | `kiro_status` | `job_id` | job object |
 | `kiro_result` | `job_id`, `wait_seconds` (0-120, default 30), `max_bytes` (1024-1048576, default 65536) | job object + `output`, `output_more` (or `pending: true`) |
 | `kiro_cancel` | `job_id` | job object (kills the whole `kiro-cli` process group) |
@@ -35,7 +35,7 @@ Job `status` is `queued` → `running` → `done` | `failed` | `canceled`. A fai
 kiro-cli is invoked as:
 
 ```
-kiro-cli chat --no-interactive [--trust-all-tools] [--trust-tools=read,grep_search] [--sandbox] "<prompt>"
+kiro-cli chat --no-interactive [--v3] [--cloud] [--trust-all-tools] [--trust-tools=read,grep_search] [--agent NAME] [--model NAME] "<prompt>"
 ```
 
 Each job runs in its own empty directory under `$STATE_DIR/work/<job_id>` (not the service's
