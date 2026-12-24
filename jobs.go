@@ -39,8 +39,15 @@ var trustToolsRe = regexp.MustCompile(`^[a-z0-9_,-]{1,200}$`)
 // nameArgRe validates --agent / --model values (single argv token, no flags).
 var nameArgRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,79}$`)
 
+// sessionIDRe matches kiro-cli session ids (UUIDs today; accept a broad token).
+var sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$`)
+
+// repoRe matches --repo: "name" or "owner/name", comma-separated for several.
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9._-]{1,100})?(,[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9._-]{1,100})?){0,4}$`)
+
 // Job is the persisted record of one kiro-cli run. The prompt itself is not
-// stored — only a bounded preview and its sha256.
+// stored — only a bounded preview, its sha256, and the flag list (Args never
+// carries the prompt).
 type Job struct {
 	ID              string     `json:"job_id"`
 	Status          string     `json:"status"`
@@ -48,6 +55,11 @@ type Job struct {
 	PromptSHA256    string     `json:"prompt_sha256"`
 	PromptBytes     int        `json:"prompt_bytes"`
 	Args            []string   `json:"args"`
+	Engine          string     `json:"engine,omitempty"`
+	Repo            string     `json:"repo,omitempty"`
+	ResumeID        string     `json:"resume_id,omitempty"`
+	SessionID       string     `json:"session_id,omitempty"`
+	StopReason      string     `json:"stop_reason,omitempty"`
 	TimeoutSeconds  int        `json:"timeout_seconds"`
 	CreatedAt       time.Time  `json:"created_at"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
@@ -72,8 +84,10 @@ type runOptions struct {
 	TrustAllTools bool
 	Agent         string
 	Model         string
-	V3            bool
-	Cloud         bool
+	Engine        string // "", "v2" or "v3"; empty lets kiro-cli / the resumed session decide
+	Cloud         bool   // --cloud (V3 cloud sandbox)
+	Repo          string // --repo owner/name (implies --cloud)
+	ResumeID      string // --resume-id <session id>
 	Timeout       time.Duration
 }
 
@@ -189,14 +203,26 @@ func promptPreview(p string) string {
 	return p
 }
 
-// buildArgs is the kiro-cli command line: `chat --no-interactive [flags] <prompt>`.
+// buildArgs is the kiro-cli command line without the prompt:
+// `chat --no-interactive --output-format stream-json [flags]` (+ prompt in run).
+// stream-json is what carries sessionId + finalText, the primitives for chaining.
 func buildArgs(o runOptions) []string {
-	args := []string{"chat", "--no-interactive"}
-	if o.V3 {
-		args = append(args, "--v3")
-	}
-	if o.Cloud {
+	args := []string{"chat", "--no-interactive", "--output-format", "stream-json"}
+	if o.Cloud || o.Repo != "" {
+		// --repo is only meaningful with --cloud; cloud sessions are V3-only.
 		args = append(args, "--cloud")
+		if o.Repo != "" {
+			args = append(args, "--repo", o.Repo)
+		}
+	}
+	if o.ResumeID != "" {
+		args = append(args, "--resume-id", o.ResumeID)
+	}
+	switch o.Engine {
+	case "v3":
+		args = append(args, "--v3")
+	case "v2":
+		args = append(args, "--v2")
 	}
 	if o.TrustAllTools {
 		args = append(args, "--trust-all-tools")
@@ -210,7 +236,7 @@ func buildArgs(o runOptions) []string {
 	if o.Model != "" {
 		args = append(args, "--model", o.Model)
 	}
-	return append(args, o.Prompt)
+	return args
 }
 
 // Start creates a job, persists it queued, and spawns its runner goroutine.
@@ -232,6 +258,9 @@ func (m *Manager) Start(o runOptions) (*Job, error) {
 		PromptSHA256:   hex.EncodeToString(sum[:]),
 		PromptBytes:    len(o.Prompt),
 		Args:           buildArgs(o),
+		Engine:         o.Engine,
+		Repo:           o.Repo,
+		ResumeID:       o.ResumeID,
 		TimeoutSeconds: int(timeout.Seconds()),
 		CreatedAt:      now,
 	}
@@ -319,7 +348,8 @@ func (m *Manager) run(ctx context.Context, ctl *jobControl, j *Job, o runOptions
 	}
 	w := &limitWriter{f: logf, limit: m.maxOutputBytes}
 
-	cmd := exec.CommandContext(ctx, m.cli, j.Args...)
+	argv := append(append([]string(nil), j.Args...), o.Prompt)
+	cmd := exec.CommandContext(ctx, m.cli, argv...)
 	cmd.Dir = workDir
 	cmd.Env = os.Environ()
 	cmd.Stdout = w
@@ -356,7 +386,51 @@ func (m *Manager) run(ctx context.Context, ctl *jobControl, j *Job, o runOptions
 			code = 1
 		}
 	}
+	// The stream-json log carries the Kiro session id + final text: record them
+	// on the job so a caller can chain the next turn with kiro_resume.
+	var si streamInfo
+	if raw, _, rerr := m.ReadOutput(j.ID, m.maxOutputBytes); rerr == nil {
+		si = parseStream(raw)
+	}
+	m.applyStream(j, si)
+	if err == nil && si.RunError != "" {
+		err = errors.New(si.RunError)
+	}
 	m.finish(j, ctx, err, "", n, truncated, code)
+}
+
+// applyStream copies what the stream-json events told us onto the job record.
+func (m *Manager) applyStream(j *Job, si streamInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if si.SessionID != "" && j.SessionID == "" {
+		j.SessionID = si.SessionID
+	}
+	if si.Engine != "" {
+		j.Engine = si.Engine
+	}
+	if si.StopReason != "" {
+		j.StopReason = si.StopReason
+	}
+}
+
+// SessionHint harvests a session id from a still-running job's log so
+// kiro_status can report it before the run finishes.
+func (m *Manager) SessionHint(id string) string {
+	raw, _, err := m.ReadOutput(id, 256<<10)
+	if err != nil || raw == "" {
+		return ""
+	}
+	si := parseStream(raw)
+	if si.SessionID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	if j := m.jobs[id]; j != nil && j.SessionID == "" {
+		j.SessionID = si.SessionID
+	}
+	m.mu.Unlock()
+	return si.SessionID
 }
 
 // finish writes the terminal state once. It is safe to call from any goroutine.

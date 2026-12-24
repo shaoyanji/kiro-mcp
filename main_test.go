@@ -28,6 +28,11 @@ func writeFakeCLI(t *testing.T, body string) string {
 
 func newTestServer(t *testing.T, cli string) (*Server, *httptest.Server) {
 	t.Helper()
+	return newTestServerWithKey(t, cli, "test-key")
+}
+
+func newTestServerWithKey(t *testing.T, cli, apiKey string) (*Server, *httptest.Server) {
+	t.Helper()
 	if cli == "" {
 		cli = writeFakeCLI(t, `printf 'fake-kiro'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'`)
 	}
@@ -35,7 +40,7 @@ func newTestServer(t *testing.T, cli string) (*Server, *httptest.Server) {
 		Port:           "0",
 		StateDir:       t.TempDir(),
 		Token:          testToken,
-		APIKey:         "test-key",
+		APIKey:         apiKey,
 		KiroCLI:        cli,
 		MaxConcurrent:  2,
 		JobTimeout:     30 * time.Second,
@@ -212,7 +217,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 	for _, tl := range list.Result.Tools {
 		names[tl.Name] = true
 	}
-	for _, want := range []string{"kiro_run", "kiro_status", "kiro_result", "kiro_cancel", "kiro_list"} {
+	for _, want := range []string{"kiro_run", "kiro_resume", "kiro_status", "kiro_result", "kiro_cancel", "kiro_list"} {
 		if !names[want] {
 			t.Fatalf("tools/list missing %s: %v", want, names)
 		}
@@ -248,8 +253,16 @@ func TestRunLifecycle(t *testing.T) {
 	if !strings.Contains(out, "fake-kiro") || !strings.Contains(out, "say hello") {
 		t.Fatalf("output: %q", out)
 	}
-	if !strings.Contains(out, "[chat] [--no-interactive] [--trust-tools=read,grep_search] [say hello]") {
-		t.Fatalf("args shape wrong: %q", out)
+	wantArgs := "[chat] [--no-interactive] [--output-format] [stream-json] [--v2] [--trust-tools=read,grep_search] [say hello]"
+	if !strings.Contains(out, wantArgs) {
+		t.Fatalf("args shape wrong: %q want %q", out, wantArgs)
+	}
+	// The prompt must never be persisted in the job's flag list.
+	argsAny, _ := doc["args"].([]any)
+	for _, a := range argsAny {
+		if s, _ := a.(string); strings.Contains(s, "say hello") {
+			t.Fatalf("prompt leaked into job args: %v", argsAny)
+		}
 	}
 	if doc["exit_code"] != float64(0) {
 		t.Fatalf("exit_code: %v", doc["exit_code"])
@@ -505,14 +518,35 @@ func TestGC(t *testing.T) {
 }
 
 func TestBuildArgs(t *testing.T) {
-	got := buildArgs(runOptions{Prompt: "p", TrustAllTools: true, TrustTools: "read", Agent: "reviewer", Model: "claude-sonnet-4.5", V3: true, Cloud: true})
-	want := []string{"chat", "--no-interactive", "--v3", "--cloud", "--trust-all-tools", "--trust-tools=read", "--agent", "reviewer", "--model", "claude-sonnet-4.5", "p"}
+	base := []string{"chat", "--no-interactive", "--output-format", "stream-json"}
+	got := buildArgs(runOptions{Prompt: "p", TrustAllTools: true, TrustTools: "read", Agent: "reviewer", Model: "claude-sonnet-4.5", Engine: "v3"})
+	want := append(append([]string{}, base...), "--v3", "--trust-all-tools", "--trust-tools=read", "--agent", "reviewer", "--model", "claude-sonnet-4.5")
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("args: %v want %v", got, want)
 	}
+	// Prompt is never part of the persisted flag list.
+	for _, a := range got {
+		if a == "p" {
+			t.Fatalf("prompt in args: %v", got)
+		}
+	}
+	got = buildArgs(runOptions{Prompt: "p", Engine: "v2"})
+	if strings.Join(got, "|") != strings.Join(append(append([]string{}, base...), "--v2"), "|") {
+		t.Fatalf("v2 args: %v", got)
+	}
 	got = buildArgs(runOptions{Prompt: "p"})
-	if strings.Join(got, "|") != "chat|--no-interactive|p" {
+	if strings.Join(got, "|") != strings.Join(base, "|") {
 		t.Fatalf("minimal args: %v", got)
+	}
+	// repo implies cloud
+	got = buildArgs(runOptions{Prompt: "p", Repo: "shaoyanji/kiro-mcp"})
+	if strings.Join(got, "|") != strings.Join(append(append([]string{}, base...), "--cloud", "--repo", "shaoyanji/kiro-mcp"), "|") {
+		t.Fatalf("repo args: %v", got)
+	}
+	// resume-id carries no engine flag (the session decides)
+	got = buildArgs(runOptions{Prompt: "p", ResumeID: "604154d7-48a6-4972-8ab8-51777f4dc5e1"})
+	if strings.Join(got, "|") != strings.Join(append(append([]string{}, base...), "--resume-id", "604154d7-48a6-4972-8ab8-51777f4dc5e1"), "|") {
+		t.Fatalf("resume args: %v", got)
 	}
 }
 
@@ -530,6 +564,253 @@ func TestBadAgentModel(t *testing.T) {
 		if !isErr || doc["error"] != tc.want {
 			t.Fatalf("%v: %v", tc.args, doc)
 		}
+	}
+}
+
+func TestAuthHeaderVariants(t *testing.T) {
+	_, ts := newTestServer(t, "")
+	defer ts.Close()
+
+	post := func(path, header, value string) int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if header != "" {
+			req.Header.Set(header, value)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	get := func(path string) int {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := post("/", "X-Kiro-Token", testToken); code != 200 {
+		t.Fatalf("X-Kiro-Token POST: %d", code)
+	}
+	if code := post("/?token="+testToken, "", ""); code != 200 {
+		t.Fatalf("?token= POST: %d", code)
+	}
+	if code := get("/healthz?token=" + testToken); code != 200 {
+		t.Fatalf("?token= GET /healthz: %d", code)
+	}
+	if code := get("/healthz?token=wrong"); code != 401 {
+		t.Fatalf("bad ?token= GET /healthz: %d", code)
+	}
+	if code := post("/", "X-Kiro-Token", "wrong"); code != 401 {
+		t.Fatalf("bad X-Kiro-Token POST: %d", code)
+	}
+}
+
+func argsContain(doc map[string]any, want string) bool {
+	args, _ := doc["args"].([]any)
+	for _, a := range args {
+		if s, _ := a.(string); s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV3RejectedWithAPIKey(t *testing.T) {
+	_, ts := newTestServer(t, "") // APIKey = "test-key"
+	defer ts.Close()
+
+	doc, isErr := callTool(t, ts.URL, 1, "kiro_run", map[string]any{"prompt": "hi", "v3": true, "wait_seconds": 10})
+	if !isErr || doc["error"] != "v3_rejected_with_api_key" {
+		t.Fatalf("v3 under API key: %v (isErr=%v)", doc, isErr)
+	}
+	// no job must have been started for a refused request
+	lst, _ := callTool(t, ts.URL, 2, "kiro_list", map[string]any{"limit": 5})
+	if lst["count"] != float64(0) {
+		t.Fatalf("refused v3 still started a job: %v", lst)
+	}
+
+	// Without API-key auth v3 is allowed and plain runs carry no --v2 lock.
+	_, ts2 := newTestServerWithKey(t, "", "")
+	defer ts2.Close()
+	doc2, isErr := callTool(t, ts2.URL, 1, "kiro_run", map[string]any{"prompt": "hi", "v3": true, "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("v3 without API key: %v", doc2)
+	}
+	if !argsContain(doc2, "--v3") {
+		t.Fatalf("expected --v3 in args: %v", doc2["args"])
+	}
+	doc3, isErr := callTool(t, ts2.URL, 2, "kiro_run", map[string]any{"prompt": "hi", "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("plain run without API key: %v", doc3)
+	}
+	if argsContain(doc3, "--v2") {
+		t.Fatalf("unexpected --v2 without API key: %v", doc3["args"])
+	}
+}
+
+func TestRepoImpliesCloud(t *testing.T) {
+	_, ts := newTestServer(t, "")
+	defer ts.Close()
+
+	doc, isErr := callTool(t, ts.URL, 1, "kiro_run", map[string]any{
+		"prompt": "list the files", "repo": "shaoyanji/kiro-mcp", "wait_seconds": 10,
+	})
+	if isErr {
+		t.Fatalf("kiro_run repo: %v", doc)
+	}
+	if doc["repo"] != "shaoyanji/kiro-mcp" {
+		t.Fatalf("repo not recorded: %v", doc["repo"])
+	}
+	if !argsContain(doc, "--cloud") || !argsContain(doc, "--repo") {
+		t.Fatalf("expected --cloud --repo in args: %v", doc["args"])
+	}
+	if argsContain(doc, "--v2") {
+		t.Fatalf("cloud session must not carry --v2: %v", doc["args"])
+	}
+	// bad repo values are refused before any job starts
+	for _, bad := range []string{"owner/repo; rm -rf /", "a b", strings.Repeat("x", 300)} {
+		d, errFlag := callTool(t, ts.URL, 2, "kiro_run", map[string]any{"prompt": "hi", "repo": bad})
+		if !errFlag || d["error"] != "bad_repo" {
+			t.Fatalf("repo %q: %v", bad, d)
+		}
+	}
+}
+
+const streamCLI = `printf '%s\n' '{"type":"runStarted","data":{"payloadSchema":"acp","engine":"v2"}}'
+printf '%s\n' '{"type":"metadata","data":{"sessionId":"11111111-2222-3333-4444-555555555555"}}'
+printf '%s\n' '{"type":"sessionUpdate","data":{"sessionId":"11111111-2222-3333-4444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chunk-one"}}}}'
+printf '%s\n' '{"type":"runFinished","data":{"sessionId":"11111111-2222-3333-4444-555555555555","status":"success","stopReason":"end_turn","finalText":"FINAL_TEXT","finalTextTruncated":false}}'
+`
+
+func TestStreamSessionAndResume(t *testing.T) {
+	cli := writeFakeCLI(t, streamCLI)
+	_, ts := newTestServer(t, cli)
+	defer ts.Close()
+
+	doc, isErr := callTool(t, ts.URL, 1, "kiro_run", map[string]any{"prompt": "turn one", "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("kiro_run: %v", doc)
+	}
+	if doc["status"] != statusDone {
+		t.Fatalf("status: %v", doc["status"])
+	}
+	const sid = "11111111-2222-3333-4444-555555555555"
+	if doc["session_id"] != sid {
+		t.Fatalf("session_id: %v", doc["session_id"])
+	}
+	if doc["engine"] != "v2" || doc["stop_reason"] != "end_turn" {
+		t.Fatalf("engine/stop_reason: %v / %v", doc["engine"], doc["stop_reason"])
+	}
+	if doc["output"] != "FINAL_TEXT" {
+		t.Fatalf("output must be stream-json finalText, got %v", doc["output"])
+	}
+	if !argsContain(doc, "--output-format") || !argsContain(doc, "stream-json") {
+		t.Fatalf("expected stream-json output format: %v", doc["args"])
+	}
+	if !argsContain(doc, "--v2") {
+		t.Fatalf("expected --v2 under API key: %v", doc["args"])
+	}
+	// kiro_status reports the same session_id
+	st, isErr := callTool(t, ts.URL, 2, "kiro_status", map[string]any{"job_id": doc["job_id"]})
+	if isErr || st["session_id"] != sid {
+		t.Fatalf("kiro_status session_id: %v", st)
+	}
+	// kiro_result reports session_id + final text too
+	res, isErr := callTool(t, ts.URL, 3, "kiro_result", map[string]any{"job_id": doc["job_id"], "wait_seconds": 0})
+	if isErr || res["session_id"] != sid || res["output"] != "FINAL_TEXT" {
+		t.Fatalf("kiro_result: %v", res)
+	}
+
+	// kiro_resume chains the next turn on the same session
+	r, isErr := callTool(t, ts.URL, 4, "kiro_resume", map[string]any{"session_id": sid, "prompt": "turn two", "wait_seconds": 10})
+	if isErr {
+		t.Fatalf("kiro_resume: %v", r)
+	}
+	if r["session_id"] != sid || r["resume_id"] != sid {
+		t.Fatalf("resume ids: %v / %v", r["session_id"], r["resume_id"])
+	}
+	if !argsContain(r, "--resume-id") || argsContain(r, "--v2") || argsContain(r, "--v3") {
+		t.Fatalf("resume args must be --resume-id without an engine flag: %v", r["args"])
+	}
+	if r["output"] != "FINAL_TEXT" {
+		t.Fatalf("resume output: %v", r["output"])
+	}
+
+	// kiro_run with resume_id is the same path
+	rr, isErr := callTool(t, ts.URL, 5, "kiro_run", map[string]any{"prompt": "turn three", "resume_id": sid, "wait_seconds": 10})
+	if isErr || rr["resume_id"] != sid || !argsContain(rr, "--resume-id") {
+		t.Fatalf("kiro_run resume_id: %v", rr)
+	}
+}
+
+func TestResumeValidation(t *testing.T) {
+	_, ts := newTestServer(t, "")
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"prompt": "hi"}, "missing_session_id"},
+		{map[string]any{"session_id": "short", "prompt": "hi"}, "bad_session_id"},
+		{map[string]any{"session_id": "../etc/passwd", "prompt": "hi"}, "bad_session_id"},
+		{map[string]any{"session_id": "11111111-2222-3333-4444-555555555555", "prompt": "  "}, "missing_prompt"},
+		{map[string]any{"session_id": "11111111-2222-3333-4444-555555555555", "prompt": "hi", "trust_tools": "read; rm"}, "bad_trust_tools"},
+	} {
+		doc, isErr := callTool(t, ts.URL, 1, "kiro_resume", tc.args)
+		if !isErr || doc["error"] != tc.want {
+			t.Fatalf("kiro_resume %v: %v", tc.args, doc)
+		}
+	}
+	// bad resume_id on kiro_run is refused too
+	doc, isErr := callTool(t, ts.URL, 2, "kiro_run", map[string]any{"prompt": "hi", "resume_id": "nope"})
+	if !isErr || doc["error"] != "bad_resume_id" {
+		t.Fatalf("bad resume_id: %v", doc)
+	}
+}
+
+func TestParseStream(t *testing.T) {
+	raw := `{"type":"runStarted","data":{"engine":"v3"}}
+{"type":"metadata","data":{"sessionId":"aaaa-bbbb-cccc-dddd"}}
+{"type":"sessionUpdate","data":{"sessionId":"aaaa-bbbb-cccc-dddd","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}}}
+{"type":"sessionUpdate","data":{"sessionId":"aaaa-bbbb-cccc-dddd","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}}}
+{"type":"runFinished","data":{"sessionId":"aaaa-bbbb-cccc-dddd","status":"success","stopReason":"end_turn","finalText":"Hello"}}
+`
+	si := parseStream(raw)
+	if si.SessionID != "aaaa-bbbb-cccc-dddd" || si.Engine != "v3" || si.StopReason != "end_turn" || !si.HasFinal || si.FinalText != "Hello" {
+		t.Fatalf("parse: %+v", si)
+	}
+	if si.Output(raw) != "Hello" {
+		t.Fatalf("output: %q", si.Output(raw))
+	}
+	if si.ChunkText != "Hello" {
+		t.Fatalf("chunks: %q", si.ChunkText)
+	}
+
+	// no runFinished → streamed chunks are the answer
+	noFinal := `{"type":"metadata","data":{"sessionId":"s-12345678"}}
+{"type":"sessionUpdate","data":{"sessionId":"s-12345678","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part1 "}}}}
+{"type":"sessionUpdate","data":{"sessionId":"s-12345678","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part2"}}}}`
+	si = parseStream(noFinal)
+	if si.HasFinal || si.Output(noFinal) != "part1 part2" || si.SessionID != "s-12345678" {
+		t.Fatalf("chunk fallback: %+v -> %q", si, si.Output(noFinal))
+	}
+
+	// plain text log (old kiro-cli / error output) is returned as-is
+	si = parseStream("plain answer\n")
+	if si.Output("plain answer\n") != "plain answer\n" || si.SessionID != "" {
+		t.Fatalf("text fallback: %+v", si)
+	}
+
+	// runError message is captured
+	si = parseStream(`{"type":"runError","data":{"sessionId":null,"stage":"engine","message":"Conflicting options"}}` + "\n")
+	if si.RunError != "Conflicting options" {
+		t.Fatalf("runError: %+v", si)
 	}
 }
 

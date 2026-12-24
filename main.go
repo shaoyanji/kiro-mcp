@@ -164,13 +164,19 @@ func jsonResp(w http.ResponseWriter, v any, status int) {
 
 // ---- auth ----------------------------------------------------------------
 
+// authorized accepts the token three ways, matching fleet-mcp: Authorization:
+// Bearer <tok>, X-Kiro-Token: <tok>, or ?token=<tok> on the URL.
 func (s *Server) authorized(r *http.Request) bool {
-	const p = "Bearer "
-	h := r.Header.Get("Authorization")
-	if len(h) <= len(p) || !strings.EqualFold(h[:len(p)], p) {
-		return false
+	tok := ""
+	if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		tok = strings.TrimSpace(h[7:])
 	}
-	tok := strings.TrimSpace(h[len(p):])
+	if tok == "" {
+		tok = strings.TrimSpace(r.Header.Get("X-Kiro-Token"))
+	}
+	if tok == "" {
+		tok = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
 	if tok == "" || s.cfg.Token == "" {
 		return false
 	}
@@ -184,7 +190,7 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="kiro-mcp"`)
 	jsonResp(w, map[string]any{
 		"error": "unauthorized",
-		"hint":  "Authorization: Bearer <KIRO_MCP_TOKEN>",
+		"hint":  "Authorization: Bearer <KIRO_MCP_TOKEN>, X-Kiro-Token: <token>, or ?token=<token>",
 	}, http.StatusUnauthorized)
 	return false
 }
@@ -247,8 +253,19 @@ type runArgs struct {
 	Model          string `json:"model"`
 	V3             bool   `json:"v3"`
 	Cloud          bool   `json:"cloud"`
+	Repo           string `json:"repo"`
+	ResumeID       string `json:"resume_id"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	WaitSeconds    int    `json:"wait_seconds"`
+}
+
+type resumeArgs struct {
+	SessionID      string `json:"session_id"`
+	Prompt         string `json:"prompt"`
+	WaitSeconds    int    `json:"wait_seconds"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+	TrustTools     string `json:"trust_tools"`
+	TrustAllTools  bool   `json:"trust_all_tools"`
 }
 
 type jobRef struct {
@@ -286,6 +303,64 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
+// startAndView starts a job and, when wait > 0, waits for it — including the
+// output text when the job finished within the wait.
+func (s *Server) startAndView(o runOptions, wait time.Duration) (any, map[string]any) {
+	j, err := s.mgr.Start(o)
+	if err != nil {
+		return toolErrorJSON("start_failed", map[string]any{"detail": err.Error()}), nil
+	}
+	v := viewOf(j)
+	if wait > 0 {
+		if done := s.mgr.Wait(j.ID, wait); done != nil {
+			v = viewOf(done)
+			if done.Terminal() {
+				if text, _, err := s.resultText(done.ID, defaultResultBytes); err == nil {
+					v.Output = &text
+				}
+			} else {
+				p := true
+				v.Pending = &p
+			}
+		}
+	}
+	b, _ := json.Marshal(v)
+	return toolResult(string(b)), nil
+}
+
+// resultText is the human-facing output of a job: the stream-json finalText
+// (or the streamed agent chunks), falling back to the raw log.
+func (s *Server) resultText(id string, maxBytes int64) (string, bool, error) {
+	raw, more, err := s.mgr.ReadOutput(id, maxBytes)
+	if err != nil {
+		return "", false, err
+	}
+	return parseStream(raw).Output(raw), more, nil
+}
+
+// engineFor picks the kiro-cli engine. Under API-key auth the default is pinned
+// to v2 (the --v2 flag is passed), and an explicit v3:true is refused: the v3
+// engine rejects API-key credentials. Cloud/repo sessions are V3-only inside
+// kiro-cli (--v2 conflicts with --cloud), so they carry no engine flag, and a
+// resumed session keeps the engine it was created with.
+func (s *Server) engineFor(a runArgs) (string, map[string]any) {
+	if a.V3 {
+		if s.cfg.APIKey != "" {
+			return "", toolErrorJSON("v3_rejected_with_api_key", map[string]any{
+				"detail": "the v3 engine rejects API-key auth; leave v3 unset (v2 is the default under KIRO_API_KEY). For a Kiro cloud session pass repo (or cloud) instead — cloud sessions run on V3 automatically.",
+			})
+		}
+		return "v3", nil
+	}
+	if a.Repo != "" || a.Cloud || a.ResumeID != "" {
+		return "", nil
+	}
+	if s.cfg.APIKey != "" {
+		return "v2", nil
+	}
+	return "", nil
+}
+
 func (s *Server) toolRun(raw json.RawMessage) (any, map[string]any) {
 	var a runArgs
 	if err := json.Unmarshal(raw, &a); err != nil {
@@ -307,41 +382,73 @@ func (s *Server) toolRun(raw json.RawMessage) (any, map[string]any) {
 	if a.Model != "" && !nameArgRe.MatchString(a.Model) {
 		return toolErrorJSON("bad_model", map[string]any{"detail": "model must match [A-Za-z0-9][A-Za-z0-9._/@:-]{0,79}"}), nil
 	}
+	if a.Repo != "" && !repoRe.MatchString(a.Repo) {
+		return toolErrorJSON("bad_repo", map[string]any{"detail": "repo must be \"name\" or \"owner/name\" (up to 5 comma-separated), e.g. \"shaoyanji/nixconfig\""}), nil
+	}
+	if a.ResumeID != "" && !sessionIDRe.MatchString(a.ResumeID) {
+		return toolErrorJSON("bad_resume_id", map[string]any{"detail": "resume_id must look like a Kiro session id ([A-Za-z0-9][A-Za-z0-9_-]{7,63})"}), nil
+	}
+	engine, engErr := s.engineFor(a)
+	if engErr != nil {
+		return engErr, nil
+	}
 	timeout := s.cfg.JobTimeout
 	if a.TimeoutSeconds > 0 {
 		timeout = time.Duration(clampInt(a.TimeoutSeconds, 10, 3600)) * time.Second
 	}
 	wait := time.Duration(clampInt(a.WaitSeconds, 0, maxWaitSeconds)) * time.Second
 
-	j, err := s.mgr.Start(runOptions{
+	return s.startAndView(runOptions{
 		Prompt:        prompt,
 		TrustTools:    a.TrustTools,
 		TrustAllTools: a.TrustAllTools,
 		Agent:         a.Agent,
 		Model:         a.Model,
-		V3:            a.V3,
+		Engine:        engine,
 		Cloud:         a.Cloud,
+		Repo:          a.Repo,
+		ResumeID:      a.ResumeID,
 		Timeout:       timeout,
-	})
-	if err != nil {
-		return toolErrorJSON("start_failed", map[string]any{"detail": err.Error()}), nil
+	}, wait)
+}
+
+// toolResume continues an existing Kiro session (local or cloud repo): it is
+// kiro_run with resume_id set to session_id.
+func (s *Server) toolResume(raw json.RawMessage) (any, map[string]any) {
+	var a resumeArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return toolErrorJSON("bad_arguments", map[string]any{"detail": err.Error()}), nil
 	}
-	v := viewOf(j)
-	if wait > 0 {
-		if done := s.mgr.Wait(j.ID, wait); done != nil {
-			v = viewOf(done)
-			if done.Terminal() {
-				if out, _, err := s.mgr.ReadOutput(done.ID, defaultResultBytes); err == nil {
-					v.Output = &out
-				}
-			} else {
-				p := true
-				v.Pending = &p
-			}
-		}
+	sid := strings.TrimSpace(a.SessionID)
+	if sid == "" {
+		return toolErrorJSON("missing_session_id", map[string]any{"detail": "session_id is required — the session_id a previous kiro_run / kiro_resume returned"}), nil
 	}
-	b, _ := json.Marshal(v)
-	return toolResult(string(b)), nil
+	if !sessionIDRe.MatchString(sid) {
+		return toolErrorJSON("bad_session_id", map[string]any{"detail": "session_id must match [A-Za-z0-9][A-Za-z0-9_-]{7,63}"}), nil
+	}
+	prompt := strings.TrimSpace(a.Prompt)
+	if prompt == "" {
+		return toolErrorJSON("missing_prompt", map[string]any{"detail": "prompt is required and must be non-empty"}), nil
+	}
+	if len(prompt) > maxPromptBytes {
+		return toolErrorJSON("prompt_too_large", map[string]any{"bytes": len(prompt), "max_bytes": maxPromptBytes}), nil
+	}
+	if a.TrustTools != "" && !trustToolsRe.MatchString(a.TrustTools) {
+		return toolErrorJSON("bad_trust_tools", map[string]any{"detail": "trust_tools must match [a-z0-9_,-]{1,200}, e.g. \"read,grep_search\""}), nil
+	}
+	timeout := s.cfg.JobTimeout
+	if a.TimeoutSeconds > 0 {
+		timeout = time.Duration(clampInt(a.TimeoutSeconds, 10, 3600)) * time.Second
+	}
+	wait := time.Duration(clampInt(a.WaitSeconds, 0, maxWaitSeconds)) * time.Second
+
+	return s.startAndView(runOptions{
+		Prompt:        prompt,
+		TrustTools:    a.TrustTools,
+		TrustAllTools: a.TrustAllTools,
+		ResumeID:      sid,
+		Timeout:       timeout,
+	}, wait)
 }
 
 func (s *Server) toolStatus(raw json.RawMessage) (any, map[string]any) {
@@ -352,6 +459,11 @@ func (s *Server) toolStatus(raw json.RawMessage) (any, map[string]any) {
 	j := s.mgr.Get(strings.TrimSpace(a.JobID))
 	if j == nil {
 		return toolErrorJSON("job_not_found", map[string]any{"job_id": a.JobID}), nil
+	}
+	if j.SessionID == "" {
+		if sid := s.mgr.SessionHint(j.ID); sid != "" {
+			j.SessionID = sid
+		}
 	}
 	b, _ := json.Marshal(viewOf(j))
 	return toolResult(string(b)), nil
@@ -376,6 +488,11 @@ func (s *Server) toolResult(raw json.RawMessage) (any, map[string]any) {
 	if j == nil {
 		return toolErrorJSON("job_not_found", map[string]any{"job_id": a.JobID}), nil
 	}
+	if j.SessionID == "" {
+		if sid := s.mgr.SessionHint(j.ID); sid != "" {
+			j.SessionID = sid
+		}
+	}
 	v := viewOf(j)
 	if !j.Terminal() {
 		p := true
@@ -383,7 +500,7 @@ func (s *Server) toolResult(raw json.RawMessage) (any, map[string]any) {
 		b, _ := json.Marshal(v)
 		return toolResult(string(b)), nil
 	}
-	out, more, err := s.mgr.ReadOutput(j.ID, maxBytes)
+	out, more, err := s.resultText(j.ID, maxBytes)
 	if err != nil {
 		return toolErrorJSON("output_read_failed", map[string]any{"job_id": j.ID, "detail": err.Error()}), nil
 	}
@@ -451,11 +568,13 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 			"protocolVersion": pv,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "kiro-mcp", "version": version},
-			"instructions": "kiro-mcp is an async gateway to Kiro CLI. Tools: kiro_run (start a headless kiro-cli chat job; returns a job_id immediately, " +
-				"optionally waits wait_seconds), kiro_status (job state), kiro_result (poll up to wait_seconds for the final output, then read it), " +
-				"kiro_cancel, kiro_list. Auth: send Authorization: Bearer <KIRO_MCP_TOKEN> on every request. Jobs are isolated in a scratch working " +
-				"directory and capped at 15 minutes by default; output is truncated at the per-job byte cap and reported as output_truncated. " +
-				"Prefer kiro_run then poll kiro_result instead of holding one call open for minutes.",
+			"instructions": "kiro-mcp is an async gateway to Kiro CLI. Tools: kiro_run (start a headless kiro-cli chat job; returns a job_id and, once " +
+				"the turn finishes, session_id; optional repo runs a Kiro cloud repo session), kiro_resume (continue an existing session by session_id — " +
+				"chain follow-up turns with it), kiro_status (job state + session_id), kiro_result (poll up to wait_seconds for the final output, then " +
+				"read it), kiro_cancel, kiro_list. Auth: Authorization: Bearer <KIRO_MCP_TOKEN>, X-Kiro-Token: <token> or ?token=<token>. Under " +
+				"API-key auth plain runs are pinned to the v2 engine (v3:true is refused); repo/cloud sessions run on Kiro's V3 cloud engine " +
+				"automatically and keep their engine when resumed. Jobs are isolated in a scratch working directory and capped at 15 minutes by " +
+				"default. Prefer kiro_run then poll kiro_result instead of holding one call open for minutes.",
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -463,12 +582,13 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 		return toolsListResult{Tools: []map[string]any{
 			{
 				"name": "kiro_run",
-				"description": "Start an async Kiro CLI run (kiro-cli chat --no-interactive). Returns a job object with job_id immediately; " +
-					"status is queued or running until the job finishes. Optional wait_seconds (0-120) blocks for that long and, if the job " +
-					"finishes, includes the output. Optional trust_tools (comma-separated categories passed as --trust-tools=..., e.g. " +
-					"\"read,grep_search\"), trust_all_tools (--trust-all-tools), agent (--agent NAME), model (--model NAME), v3 (--v3), " +
-					"cloud (--cloud sandbox), timeout_seconds (10-3600, default 900). " +
-					"The prompt is the only content sent to Kiro; the run happens in an empty scratch directory.",
+				"description": "Start an async Kiro CLI run (kiro-cli chat --no-interactive, stream-json). Returns a job object with job_id immediately; " +
+					"status is queued or running until the job finishes, then the job carries session_id and the output is the final answer text. " +
+					"Optional wait_seconds (0-120) blocks for that long and, if the job finishes, includes output + session_id. Optional repo " +
+					"(owner/name) opens a Kiro cloud repo session (implies cloud; returns a session_id that kiro_resume continues), resume_id " +
+					"(continue a session directly), trust_tools (--trust-tools=read,grep_search), trust_all_tools, agent, model, cloud (--cloud " +
+					"sandbox), timeout_seconds (10-3600, default 900). The engine is v2 under API-key auth (v3:true is refused); repo/cloud " +
+					"sessions run on the V3 cloud engine automatically.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -477,8 +597,10 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 						"trust_all_tools": map[string]any{"type": "boolean", "description": "Optional. Pass --trust-all-tools to kiro-cli."},
 						"agent":           map[string]any{"type": "string", "description": "Optional. Agent name (kiro-cli --agent NAME)."},
 						"model":           map[string]any{"type": "string", "description": "Optional. Model id (kiro-cli --model NAME)."},
-						"v3":              map[string]any{"type": "boolean", "description": "Optional. Pass --v3 (V3 agent engine)."},
-						"cloud":           map[string]any{"type": "boolean", "description": "Optional. Pass --cloud (cloud sandbox, V3 only)."},
+						"v3":              map[string]any{"type": "boolean", "description": "Optional. Pass --v3 (V3 agent engine). Refused while KIRO_API_KEY auth is in use; leave unset (v2 default) or use repo/cloud for a V3 cloud session."},
+						"cloud":           map[string]any{"type": "boolean", "description": "Optional. Pass --cloud: a Kiro V3 cloud sandbox session (empty unless repo is given)."},
+						"repo":            map[string]any{"type": "string", "description": "Optional. Repository to open in a Kiro cloud session: \"owner/name\" (or \"name\", comma-separated for several). Implies cloud; the returned session_id is what kiro_resume continues."},
+						"resume_id":       map[string]any{"type": "string", "description": "Optional. Continue an existing Kiro session id (same as kiro_resume)."},
 						"timeout_seconds": map[string]any{"type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional. Wall-clock limit for the job; default 900."},
 						"wait_seconds":    map[string]any{"type": "integer", "minimum": 0, "maximum": 120, "description": "Optional. Block up to this many seconds for completion before returning the job (default 0)."},
 					},
@@ -486,8 +608,27 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 				},
 			},
 			{
+				"name": "kiro_resume",
+				"description": "Continue an existing Kiro session (local or cloud repo): sends a follow-up prompt to session_id with " +
+					"kiro-cli --resume-id. Returns a job object like kiro_run; the job's session_id stays the same, so chain turns by calling " +
+					"kiro_resume again. The session keeps the engine and working context it was created with (a cloud repo session stays on its " +
+					"cloned repo).",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"session_id":      map[string]any{"type": "string", "description": "The session_id returned by a previous kiro_run / kiro_resume. Required."},
+						"prompt":          map[string]any{"type": "string", "description": "The follow-up prompt for this turn. Required."},
+						"wait_seconds":    map[string]any{"type": "integer", "minimum": 0, "maximum": 120, "description": "Optional. Block up to this many seconds for completion before returning the job (default 0)."},
+						"timeout_seconds": map[string]any{"type": "integer", "minimum": 10, "maximum": 3600, "description": "Optional. Wall-clock limit for the job; default 900."},
+						"trust_tools":     map[string]any{"type": "string", "description": "Optional. Comma-separated tool categories trusted for this turn (kiro-cli --trust-tools=read,grep_search)."},
+						"trust_all_tools": map[string]any{"type": "boolean", "description": "Optional. Pass --trust-all-tools to kiro-cli."},
+					},
+					"required": []string{"session_id", "prompt"},
+				},
+			},
+			{
 				"name":        "kiro_status",
-				"description": "Show one kiro-mcp job: status (queued|running|done|failed|canceled), timings, exit_code, error, output size and truncation flag.",
+				"description": "Show one kiro-mcp job: status (queued|running|done|failed|canceled), session_id, engine, repo, timings, exit_code, error, output size and truncation flag.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -499,8 +640,9 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 			{
 				"name": "kiro_result",
 				"description": "Fetch a job's result. Waits up to wait_seconds (0-120, default 30) for the job to finish; if it is still running " +
-					"returns pending:true and the job state, otherwise returns the job plus its output (up to max_bytes, default 65536, max 1048576) " +
-					"and output_more when the log is longer.",
+					"returns pending:true and the job state, otherwise returns the job (including session_id, engine, stop_reason) plus its output " +
+					"— the final answer text from kiro-cli's stream-json (up to max_bytes, default 65536, max 1048576) — and output_more when " +
+					"the log is longer.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -550,6 +692,8 @@ func (s *Server) handle(method string, params json.RawMessage) (any, map[string]
 		switch p.Name {
 		case "kiro_run":
 			return s.toolRun(args)
+		case "kiro_resume":
+			return s.toolResume(args)
 		case "kiro_status":
 			return s.toolStatus(args)
 		case "kiro_result":
