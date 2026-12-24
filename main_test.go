@@ -814,6 +814,60 @@ func TestParseStream(t *testing.T) {
 	}
 }
 
+func TestQueuedJobTimeoutStartsAtRun(t *testing.T) {
+	dir := t.TempDir()
+	cli := writeFakeCLI(t, `case "$*" in *slow*) sleep 0.5;; *fast*) sleep 0.05;; esac; printf 'ok\n'`)
+	m, err := NewManager(dir, cli, 1, 1<<20, time.Hour, 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, err := m.Start(runOptions{Prompt: "slow", Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if s := m.Get(slow.ID); s != nil && s.Status == statusRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow job never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The single slot is held for ~0.5s; fast has only a 300ms budget, which must
+	// start counting when it RUNS, not while it waits in the queue.
+	fast, err := m.Start(runOptions{Prompt: "fast", Timeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Wait(fast.ID, 5*time.Second); got == nil || got.Status != statusDone {
+		t.Fatalf("queued job burned its timeout while waiting: %+v", got)
+	}
+	_ = m.Wait(slow.ID, 5*time.Second)
+}
+
+func TestPendingRunFillsSessionID(t *testing.T) {
+	cli := writeFakeCLI(t, `printf '%s\n' '{"type":"metadata","data":{"sessionId":"99999999-8888-7777-6666-555555555555"}}'; sleep 2; printf '%s\n' '{"type":"runFinished","data":{"sessionId":"99999999-8888-7777-6666-555555555555","status":"success","stopReason":"end_turn","finalText":"LATE"}}'`)
+	_, ts := newTestServer(t, cli)
+	defer ts.Close()
+
+	doc, isErr := callTool(t, ts.URL, 1, "kiro_run", map[string]any{"prompt": "slow one", "wait_seconds": 1})
+	if isErr {
+		t.Fatalf("kiro_run: %v", doc)
+	}
+	if doc["pending"] != true {
+		t.Fatalf("expected pending, got %v", doc)
+	}
+	if doc["session_id"] != "99999999-8888-7777-6666-555555555555" {
+		t.Fatalf("pending kiro_run did not surface session_id: %v", doc["session_id"])
+	}
+	res, isErr := callTool(t, ts.URL, 2, "kiro_result", map[string]any{"job_id": doc["job_id"], "wait_seconds": 10})
+	if isErr || res["status"] != statusDone || res["output"] != "LATE" {
+		t.Fatalf("result: %v", res)
+	}
+}
+
 func TestNewServerRequiresToken(t *testing.T) {
 	cfg := loadConfig()
 	_ = cfg

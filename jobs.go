@@ -274,12 +274,16 @@ func (m *Manager) Start(o runOptions) (*Job, error) {
 		m.mu.Unlock()
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// The wall-clock limit starts when the job actually RUNS (run() opens the
+	// deadline after it holds a concurrency slot), not at creation: a queued job
+	// must not burn its timeout waiting for a slot.
+	ctx, cancel := context.WithCancel(context.Background())
 	ctl := &jobControl{cancel: cancel, done: make(chan struct{})}
 	m.live[id] = ctl
 	snap := j.snapshot()
 	m.mu.Unlock()
 
+	o.Timeout = timeout
 	go m.run(ctx, ctl, j, o)
 	return snap, nil
 }
@@ -336,20 +340,28 @@ func (m *Manager) run(ctx context.Context, ctl *jobControl, j *Job, o runOptions
 		return
 	}
 
+	// The wall-clock limit starts only now that the job holds a slot.
+	timeout := o.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	runCtx, runCancel := context.WithTimeout(ctx, timeout)
+	defer runCancel()
+
 	workDir := filepath.Join(m.dir, "work", j.ID)
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		m.finish(j, ctx, nil, "work dir: "+err.Error(), 0, false)
+		m.finish(j, runCtx, nil, "work dir: "+err.Error(), 0, false)
 		return
 	}
 	logf, err := os.OpenFile(m.logFile(j.ID), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		m.finish(j, ctx, nil, "log file: "+err.Error(), 0, false)
+		m.finish(j, runCtx, nil, "log file: "+err.Error(), 0, false)
 		return
 	}
 	w := &limitWriter{f: logf, limit: m.maxOutputBytes}
 
 	argv := append(append([]string(nil), j.Args...), o.Prompt)
-	cmd := exec.CommandContext(ctx, m.cli, argv...)
+	cmd := exec.CommandContext(runCtx, m.cli, argv...)
 	cmd.Dir = workDir
 	cmd.Env = os.Environ()
 	cmd.Stdout = w
@@ -396,7 +408,7 @@ func (m *Manager) run(ctx context.Context, ctl *jobControl, j *Job, o runOptions
 	if err == nil && si.RunError != "" {
 		err = errors.New(si.RunError)
 	}
-	m.finish(j, ctx, err, "", n, truncated, code)
+	m.finish(j, runCtx, err, "", n, truncated, code)
 }
 
 // applyStream copies what the stream-json events told us onto the job record.

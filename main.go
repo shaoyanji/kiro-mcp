@@ -321,6 +321,11 @@ func (s *Server) startAndView(o runOptions, wait time.Duration) (any, map[string
 			} else {
 				p := true
 				v.Pending = &p
+				if v.SessionID == "" {
+					if sid := s.mgr.SessionHint(j.ID); sid != "" {
+						v.SessionID = sid
+					}
+				}
 			}
 		}
 	}
